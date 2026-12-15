@@ -1,0 +1,14 @@
+.{
+    .name = .zkdl,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.0",
+    .fingerprint = 0x24d138f576817055,
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "include/",
+        "src/",
+        "LICENSE",
+        "README.md",
+    },
+}

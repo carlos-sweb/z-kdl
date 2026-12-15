@@ -1,0 +1,60 @@
+const std = @import("std");
+const testing = std.testing;
+const zkdl = @import("zkdl");
+
+test "parse basic KDL v2.0.0 document and canonical stringify" {
+    const alloc = testing.allocator;
+    var doc = try zkdl.parse(alloc,
+        \\// server config
+        \\(svc)server "api" port=8080 tls=#true {
+        \\    timeout 30.5
+        \\    /- disabled_child
+        \\    route "/health" method="GET"
+        \\}
+    );
+    defer doc.deinit();
+
+    try testing.expectEqual(@as(usize, 1), doc.nodes.items.len);
+    const srv = doc.nodes.items[0];
+    try testing.expectEqualStrings("server", srv.name);
+    try testing.expectEqualStrings("svc", srv.type_annotation.?);
+    try testing.expectEqual(@as(usize, 1), srv.args.items.len);
+    try testing.expectEqualStrings("api", srv.args.items[0].payload.string);
+    try testing.expectEqual(@as(i64, 8080), srv.getProp("port").?.payload.number.as_i64.?);
+    try testing.expectEqual(true, srv.getProp("tls").?.payload.boolean);
+    try testing.expectEqual(@as(usize, 2), srv.children.items.len);
+
+    const out = try zkdl.stringify(alloc, &doc, .{});
+    defer alloc.free(out);
+    try testing.expectEqualStrings(
+        \\(svc)server api port=8080 tls=#true {
+        \\    timeout 30.5
+        \\    route "/health" method=GET
+        \\}
+        \\
+    , out);
+}
+
+test "parse numbers: hex, octal, binary, keywords, and arbitrary exponent" {
+    const alloc = testing.allocator;
+    var doc = try zkdl.parse(alloc, "nums 0xff 0o77 0b1010 #inf #-inf #nan #null 1.23e1000");
+    defer doc.deinit();
+
+    const n = doc.nodes.items[0];
+    try testing.expectEqual(@as(usize, 8), n.args.items.len);
+    try testing.expectEqualStrings("255", n.args.items[0].payload.number.canonical);
+    try testing.expectEqualStrings("63", n.args.items[1].payload.number.canonical);
+    try testing.expectEqualStrings("10", n.args.items[2].payload.number.canonical);
+    try testing.expectEqual(zkdl.ValueKind.inf, n.args.items[3].kind());
+    try testing.expectEqual(zkdl.ValueKind.neg_inf, n.args.items[4].kind());
+    try testing.expectEqual(zkdl.ValueKind.nan, n.args.items[5].kind());
+    try testing.expectEqual(zkdl.ValueKind.null_val, n.args.items[6].kind());
+    try testing.expectEqualStrings("1.23E+1000", n.args.items[7].payload.number.canonical);
+}
+
+test "reject bare v1 keywords and disallowed control characters" {
+    const alloc = testing.allocator;
+    try testing.expectError(error.InvalidIdentifier, zkdl.parse(alloc, "node true"));
+    try testing.expectError(error.InvalidIdentifier, zkdl.parse(alloc, "node null"));
+    try testing.expectError(error.DisallowedCodePoint, zkdl.parse(alloc, "node \"\x00\""));
+}
