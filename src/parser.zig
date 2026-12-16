@@ -73,15 +73,19 @@ fn validateInput(slice: []const u8) ParseError!void {
             i += 16;
             continue;
         }
-        // Fallback: validate at least one scalar in this chunk
-        const b = slice[i];
-        if (b < 0x80) {
-            if (uni.isDisallowedCodePoint(b)) return error.DisallowedCodePoint;
-            i += 1;
-        } else {
-            const d = uni.decodeUtf8(slice, i) catch return error.InvalidUtf8;
-            if (uni.isDisallowedCodePoint(d.cp)) return error.DisallowedCodePoint;
-            i += d.len;
+        // Process the full 16-byte window scalarly so we don't re-load the same
+        // non-ASCII byte in overlapping SIMD chunks.
+        const chunk_end = i + 16;
+        while (i < chunk_end) {
+            const b = slice[i];
+            if (b < 0x80) {
+                if (uni.isDisallowedCodePoint(b)) return error.DisallowedCodePoint;
+                i += 1;
+            } else {
+                const d = uni.decodeUtf8(slice, i) catch return error.InvalidUtf8;
+                if (uni.isDisallowedCodePoint(d.cp)) return error.DisallowedCodePoint;
+                i += d.len;
+            }
         }
     }
     while (i < slice.len) {
