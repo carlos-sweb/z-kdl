@@ -1,4 +1,6 @@
 //! Spec-compliant KDL v2.0.0 recursive-descent parser with integrated scanner.
+//! Uses a separate scratch ArenaAllocator for all temporary buffers and slashdash
+//! subtrees so the returned Document arena contains zero dead memory.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
@@ -29,8 +31,12 @@ pub fn parse(backing_alloc: Allocator, input: []const u8) ParseError!ast.Documen
     var doc = ast.Document.init(backing_alloc);
     errdefer doc.deinit();
 
+    var scratch_arena = std.heap.ArenaAllocator.init(backing_alloc);
+    defer scratch_arena.deinit();
+
     var p = Parser{
         .alloc = doc.allocator(),
+        .scratch = scratch_arena.allocator(),
         .input = input,
         .pos = 0,
         .depth = 0,
@@ -48,10 +54,36 @@ pub fn parse(backing_alloc: Allocator, input: []const u8) ParseError!ast.Documen
     return doc;
 }
 
-/// Validates that the entire document (after optional leading BOM) is valid UTF-8
-/// and contains zero KDL v2.0.0 disallowed literal code points.
+/// SIMD-accelerated validation that the entire document (after optional leading BOM)
+/// is valid UTF-8 and contains zero KDL v2.0.0 disallowed literal code points.
 fn validateInput(slice: []const u8) ParseError!void {
+    const Vec = @Vector(16, u8);
+    const v_ascii_max: Vec = @splat(0x7F);
+    const v_lo_max: Vec = @splat(0x08);
+    const v_mid_min: Vec = @splat(0x0E);
+    const v_mid_max: Vec = @splat(0x1F);
+
     var i: usize = 0;
+    while (i + 16 <= slice.len) {
+        const chunk: Vec = slice[i..][0..16].*;
+        const is_ascii_not_del = chunk < v_ascii_max;
+        const not_lo_ctrl = chunk > v_lo_max;
+        const not_mid_ctrl = (chunk < v_mid_min) | (chunk > v_mid_max);
+        if (@reduce(.And, is_ascii_not_del & not_lo_ctrl & not_mid_ctrl)) {
+            i += 16;
+            continue;
+        }
+        // Fallback: validate at least one scalar in this chunk
+        const b = slice[i];
+        if (b < 0x80) {
+            if (uni.isDisallowedCodePoint(b)) return error.DisallowedCodePoint;
+            i += 1;
+        } else {
+            const d = uni.decodeUtf8(slice, i) catch return error.InvalidUtf8;
+            if (uni.isDisallowedCodePoint(d.cp)) return error.DisallowedCodePoint;
+            i += d.len;
+        }
+    }
     while (i < slice.len) {
         const b = slice[i];
         if (b < 0x80) {
@@ -65,8 +97,16 @@ fn validateInput(slice: []const u8) ParseError!void {
     }
 }
 
+/// Branchless ASCII lookup for identifier chars via `uni.ASCII_IDENT_TABLE`.
+inline fn isAsciiIdentChar(b: u8) bool {
+    return uni.ASCII_IDENT_TABLE[b];
+}
+
 const Parser = struct {
+    /// Active AST allocator (swapped to `scratch` while inside a slashdash subtree).
     alloc: Allocator,
+    /// Temporary scratch allocator freed when `parse()` returns.
+    scratch: Allocator,
     input: []const u8,
     pos: usize,
     depth: usize,
@@ -88,10 +128,18 @@ const Parser = struct {
     /// Consumes a single newline (`\r\n` counts as one). Returns true if consumed.
     fn consumeNewline(self: *Parser) bool {
         if (self.pos >= self.input.len) return false;
-        if (self.input[self.pos] == '\r') {
-            self.pos += 1;
-            if (self.pos < self.input.len and self.input[self.pos] == '\n') self.pos += 1;
-            return true;
+        const b = self.input[self.pos];
+        if (b < 0x80) {
+            if (b == '\r') {
+                self.pos += 1;
+                if (self.pos < self.input.len and self.input[self.pos] == '\n') self.pos += 1;
+                return true;
+            }
+            if (uni.ASCII_NEWLINE_TABLE[b]) {
+                self.pos += 1;
+                return true;
+            }
+            return false;
         }
         const d = self.peekCp() orelse return false;
         if (uni.isNewline(d.cp)) {
@@ -106,6 +154,12 @@ const Parser = struct {
         if (self.pos + 1 < self.input.len and self.input[self.pos] == '/' and self.input[self.pos + 1] == '/') {
             self.pos += 2;
             while (self.pos < self.input.len) {
+                const b = self.input[self.pos];
+                if (b < 0x80) {
+                    if (uni.ASCII_NEWLINE_TABLE[b]) break;
+                    self.pos += 1;
+                    continue;
+                }
                 const d = self.peekCp() orelse break;
                 if (uni.isNewline(d.cp)) break;
                 self.pos += d.len;
@@ -142,10 +196,17 @@ const Parser = struct {
     fn skipWs(self: *Parser) ParseError!bool {
         var any = false;
         while (self.pos < self.input.len) {
-            if (try self.consumeBlockComment()) {
+            const b = self.input[self.pos];
+            if (b == ' ' or b == '\t') {
+                self.pos += 1;
                 any = true;
                 continue;
             }
+            if (b == '/' and try self.consumeBlockComment()) {
+                any = true;
+                continue;
+            }
+            if (b < 0x80) break;
             const d = self.peekCp() orelse break;
             if (uni.isWhitespace(d.cp)) {
                 self.pos += d.len;
@@ -221,25 +282,30 @@ const Parser = struct {
                 return;
             }
             if (self.input[self.pos] == ';') {
-                // Empty statement / stray semicolon is NOT allowed in KDL v2.0.0!
                 return error.UnexpectedToken;
             }
 
             const slashdashed = try self.consumeSlashdash();
             if (slashdashed) {
                 if (self.atEof() or self.input[self.pos] == '}') return error.UnexpectedToken;
+                // Allocate discarded slashdash node & its subtree in scratch arena (zero dead memory in Document)
+                const saved_alloc = self.alloc;
+                self.alloc = self.scratch;
+                defer self.alloc = saved_alloc;
+                _ = try self.parseNode(in_block);
+                continue;
             }
 
             const node = try self.parseNode(in_block);
-            if (!slashdashed) {
-                self.node_count += 1;
-                if (self.node_count > limits.max_nodes) return error.NodeLimitExceeded;
-                try out.append(self.alloc, node);
-            }
+            try out.append(self.alloc, node);
         }
     }
 
     fn parseNode(self: *Parser, in_block: bool) ParseError!*ast.Node {
+        // Count ALL parsed nodes (including slashdashed ones) so `/-` cannot bypass max_nodes
+        self.node_count += 1;
+        if (self.node_count > limits.max_nodes) return error.NodeLimitExceeded;
+
         const type_ann = try self.parseOptionalType();
         if (type_ann != null) {
             _ = try self.skipWs();
@@ -284,19 +350,20 @@ const Parser = struct {
                 continue;
             }
 
-            // Slashdashed entry or slashdashed children block
+            // Slashdashed entry or slashdashed children block -> allocate in scratch arena
             if (self.pos + 1 < self.input.len and b == '/' and self.input[self.pos + 1] == '-') {
                 _ = try self.consumeSlashdash();
                 if (self.atEof()) return error.UnexpectedToken;
+                const saved_alloc = self.alloc;
+                self.alloc = self.scratch;
+                defer self.alloc = saved_alloc;
                 if (self.input[self.pos] == '{') {
-                    // Slashdashed children block
                     saw_any_children = true;
                     var dummy: std.ArrayListUnmanaged(*ast.Node) = .empty;
                     try self.parseChildrenBlock(&dummy);
                     continue;
                 }
                 if (saw_any_children) return error.UnexpectedToken;
-                // Parse and discard entry (prop or arg); `/-` is an unambiguous boundary
                 _ = try self.parsePropOrArg(null);
                 continue;
             }
@@ -321,21 +388,17 @@ const Parser = struct {
     }
 
     /// Parses either `prop` (`string ws* '=' ws* value`) or `arg` (`value`).
-    /// If `target_node` is non-null, inserts into `args` or `props`.
     fn parsePropOrArg(self: *Parser, target_node: ?*ast.Node) ParseError!void {
         const start_pos = self.pos;
 
-        // If it starts with `(`, it MUST be a typed arg (properties cannot have a type annotation on the key!).
         if (self.peekByte() == '(') {
             const val = try self.parseValue();
             if (target_node) |n| try n.args.append(self.alloc, val);
             return;
         }
 
-        // Try parsing a string first; if followed by `ws* '='`, it's a property!
         if (self.canStartString()) {
             const key_or_str = self.parseString() catch |err| {
-                // If it wasn't a valid string (e.g. a number or keyword starting with #), restore and parse value.
                 self.pos = start_pos;
                 const val = self.parseValue() catch return err;
                 if (target_node) |n| try n.args.append(self.alloc, val);
@@ -350,14 +413,11 @@ const Parser = struct {
                 if (target_node) |n| try n.setProp(self.alloc, key_or_str, val);
                 return;
             }
-            // Otherwise it was a plain string argument! Restore position to right after the string
-            // so outer loop's skipNodeSpace sees whether there was whitespace after it.
             self.pos = after_str;
             if (target_node) |n| try n.args.append(self.alloc, .{ .payload = .{ .string = key_or_str } });
             return;
         }
 
-        // Otherwise must be a number or keyword value argument
         const val = try self.parseValue();
         if (target_node) |n| try n.args.append(self.alloc, val);
     }
@@ -366,15 +426,16 @@ const Parser = struct {
         const b = self.peekByte() orelse return false;
         if (b == '"') return true;
         if (b == '#') {
-            // Raw string starts with #+" (at least one # followed by ")
             var i = self.pos;
             while (i < self.input.len and self.input[i] == '#') : (i += 1) {}
             return i < self.input.len and self.input[i] == '"';
         }
-        // Could be bare identifier
-        const d = self.peekCp() orelse return false;
-        if (!uni.isIdentChar(d.cp)) return false;
-        // Quick reject obvious numbers so parseValue handles them directly
+        if (b < 0x80) {
+            if (!isAsciiIdentChar(b)) return false;
+        } else {
+            const d = self.peekCp() orelse return false;
+            if (!uni.isIdentChar(d.cp)) return false;
+        }
         if (std.ascii.isDigit(b)) return false;
         if (b == '.' and self.pos + 1 < self.input.len and std.ascii.isDigit(self.input[self.pos + 1])) return false;
         if ((b == '+' or b == '-') and self.pos + 1 < self.input.len) {
@@ -403,7 +464,6 @@ const Parser = struct {
         }
         const b = self.peekByte() orelse return error.UnexpectedEof;
 
-        // `#` -> either raw string (#+"...") or keyword (#true, #false, #null, #inf, #-inf, #nan)
         if (b == '#') {
             var i = self.pos;
             while (i < self.input.len and self.input[i] == '#') : (i += 1) {}
@@ -415,19 +475,16 @@ const Parser = struct {
             return .{ .type_annotation = type_ann, .payload = payload };
         }
 
-        // Quoted or multiline string
         if (b == '"') {
             const s = try self.parseQuotedString();
             return .{ .type_annotation = type_ann, .payload = .{ .string = s } };
         }
 
-        // Number if starts with digit or [+-]digit
         if (self.looksLikeNumber()) {
             const num = try self.parseNumber();
             return .{ .type_annotation = type_ann, .payload = .{ .number = num } };
         }
 
-        // Otherwise bare identifier string
         const s = try self.parseBareIdentifier();
         return .{ .type_annotation = type_ann, .payload = .{ .string = s } };
     }
@@ -449,6 +506,12 @@ const Parser = struct {
         self.pos += 1;
         const start = self.pos;
         while (self.pos < self.input.len) {
+            const b = self.input[self.pos];
+            if (b < 0x80) {
+                if (!isAsciiIdentChar(b)) break;
+                self.pos += 1;
+                continue;
+            }
             const d = self.peekCp() orelse break;
             if (!uni.isIdentChar(d.cp)) break;
             self.pos += d.len;
@@ -473,12 +536,18 @@ const Parser = struct {
     fn parseBareIdentifier(self: *Parser) ParseError![]const u8 {
         const start = self.pos;
         while (self.pos < self.input.len) {
+            const b = self.input[self.pos];
+            if (b < 0x80) {
+                if (!isAsciiIdentChar(b)) break;
+                self.pos += 1;
+                continue;
+            }
             const d = self.peekCp() orelse break;
             if (!uni.isIdentChar(d.cp)) break;
             self.pos += d.len;
         }
         const ident = self.input[start..self.pos];
-        if (!uni.isValidBareIdentifier(ident)) return error.InvalidIdentifier;
+        if (!uni.isAllowedBareIdentifierPrefixAndKeyword(ident)) return error.InvalidIdentifier;
         return try self.alloc.dupe(u8, ident);
     }
 
@@ -490,59 +559,78 @@ const Parser = struct {
         }
         if (hashes == 0 or self.peekByte() != '"') return error.InvalidString;
 
-        // Check if multiline raw string: `#"""..."""#`
         if (self.pos + 2 < self.input.len and self.input[self.pos + 1] == '"' and self.input[self.pos + 2] == '"') {
             self.pos += 3;
             if (!self.consumeNewline()) return error.InvalidString;
             return self.parseMultilineBody(hashes, true);
         }
 
-        // Single-line raw string `#"..."#`
         self.pos += 1; // consume opening '"'
         const start = self.pos;
         while (self.pos < self.input.len) {
-            const d = self.peekCp() orelse return error.InvalidString;
-            if (uni.isNewline(d.cp)) return error.InvalidString;
-            if (d.cp == '"') {
-                if (self.matchesClosingHashes(self.pos + 1, hashes)) {
+            const b = self.input[self.pos];
+            if (b < 0x80) {
+                if (uni.ASCII_NEWLINE_TABLE[b]) return error.InvalidString;
+                if (b == '"' and self.matchesClosingHashes(self.pos + 1, hashes)) {
                     const raw = self.input[start..self.pos];
                     self.pos += 1 + hashes;
                     return try self.alloc.dupe(u8, raw);
                 }
+                self.pos += 1;
+                continue;
             }
+            const d = self.peekCp() orelse return error.InvalidString;
+            if (uni.isNewline(d.cp)) return error.InvalidString;
             self.pos += d.len;
         }
         return error.InvalidString;
     }
 
+    /// Chunked single-line quoted string parser: zero intermediate copies when no escapes.
     fn parseQuotedString(self: *Parser) ParseError![]const u8 {
         if (self.peekByte() != '"') return error.InvalidString;
-        // Check for multiline string `"""`
         if (self.pos + 2 < self.input.len and self.input[self.pos + 1] == '"' and self.input[self.pos + 2] == '"') {
             self.pos += 3;
             if (!self.consumeNewline()) return error.InvalidString;
             return self.parseMultilineBody(0, false);
         }
 
-        // Single-line quoted string `"..."`
         self.pos += 1; // consume opening '"'
+        const start = self.pos;
+        var chunk_start = start;
         var out: std.ArrayListUnmanaged(u8) = .empty;
-        errdefer out.deinit(self.alloc);
+        var has_escapes = false;
 
         while (self.pos < self.input.len) {
             const b = self.input[self.pos];
             if (b == '"') {
+                const end = self.pos;
                 self.pos += 1;
-                return try out.toOwnedSlice(self.alloc);
+                if (!has_escapes) {
+                    return try self.alloc.dupe(u8, self.input[start..end]);
+                }
+                if (end > chunk_start) {
+                    try out.appendSlice(self.scratch, self.input[chunk_start..end]);
+                }
+                return try self.alloc.dupe(u8, out.items);
             }
             if (b == '\\') {
+                has_escapes = true;
+                if (self.pos > chunk_start) {
+                    try out.appendSlice(self.scratch, self.input[chunk_start..self.pos]);
+                }
                 self.pos += 1;
-                try self.parseEscape(&out);
+                try self.parseEscape(self.scratch, &out);
+                chunk_start = self.pos;
+                continue;
+            }
+            if (b < 0x80) {
+                if (uni.ASCII_NEWLINE_TABLE[b]) return error.InvalidString;
+                self.pos += 1;
                 continue;
             }
             const d = self.peekCp() orelse return error.InvalidString;
             if (uni.isNewline(d.cp)) return error.InvalidString;
-            try out.appendSlice(self.alloc, self.input[self.pos .. self.pos + d.len]);
             self.pos += d.len;
         }
         return error.InvalidString;
@@ -557,15 +645,14 @@ const Parser = struct {
         return true;
     }
 
-    /// Parses KDL v2.0.0 multiline string body (raw or escaped) with exact dedentation.
+    /// Parses KDL v2.0.0 multiline string body (raw or escaped) using `self.scratch`
+    /// for all temporary line/prefix/dedent buffers; only the final string is copied to `self.alloc`.
     fn parseMultilineBody(self: *Parser, hashes: usize, is_raw: bool) ParseError![]const u8 {
-        // Scan until closing `"""` + `#` * hashes (respecting `\` escapes when !is_raw).
         const body_start = self.pos;
         var close_pos: ?usize = null;
 
         while (self.pos < self.input.len) {
             if (!is_raw and self.input[self.pos] == '\\') {
-                // Skip escaped char (or whitespace escape)
                 self.pos += 1;
                 if (self.pos < self.input.len) {
                     const d = self.peekCp() orelse return error.InvalidEscape;
@@ -583,18 +670,19 @@ const Parser = struct {
                 self.pos += 3 + hashes;
                 break;
             }
-            const d = self.peekCp() orelse return error.InvalidString;
-            self.pos += d.len;
+            const b = self.input[self.pos];
+            if (b < 0x80) {
+                self.pos += 1;
+            } else {
+                const d = self.peekCp() orelse return error.InvalidString;
+                self.pos += d.len;
+            }
         }
 
         const end = close_pos orelse return error.InvalidString;
         const raw_body = self.input[body_start..end];
 
-        // Split raw_body into logical lines on UNESCAPED newlines
-        // (when !is_raw, a `\<ws|nl>+` whitespace escape consumes its newlines).
         var lines: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer lines.deinit(self.alloc);
-
         var li: usize = 0;
         var line_start: usize = 0;
         while (li < raw_body.len) {
@@ -616,29 +704,37 @@ const Parser = struct {
                 continue;
             }
             if (raw_body[li] == '\r') {
-                try lines.append(self.alloc, raw_body[line_start..li]);
+                try lines.append(self.scratch, raw_body[line_start..li]);
                 li += 1;
                 if (li < raw_body.len and raw_body[li] == '\n') li += 1;
                 line_start = li;
                 continue;
             }
+            const b = raw_body[li];
+            if (b < 0x80) {
+                if (b == '\n' or b == 0x0B or b == 0x0C) {
+                    try lines.append(self.scratch, raw_body[line_start..li]);
+                    li += 1;
+                    line_start = li;
+                    continue;
+                }
+                li += 1;
+                continue;
+            }
             const d = uni.decodeUtf8(raw_body, li) catch return error.InvalidUtf8;
             if (uni.isNewline(d.cp)) {
-                try lines.append(self.alloc, raw_body[line_start..li]);
+                try lines.append(self.scratch, raw_body[line_start..li]);
                 li += d.len;
                 line_start = li;
                 continue;
             }
             li += d.len;
         }
-        try lines.append(self.alloc, raw_body[line_start..]);
+        try lines.append(self.scratch, raw_body[line_start..]);
 
-        // The final line before `"""` MUST contain ONLY unicode-space characters
-        // (and when !is_raw, optional whitespace escapes `\<ws|nl>+` which contribute 0 prefix chars).
         if (lines.items.len == 0) return error.InvalidString;
         const raw_closing = lines.items[lines.items.len - 1];
         var prefix_buf: std.ArrayListUnmanaged(u8) = .empty;
-        defer prefix_buf.deinit(self.alloc);
         {
             var pi: usize = 0;
             while (pi < raw_closing.len) {
@@ -657,62 +753,55 @@ const Parser = struct {
                 }
                 const d = uni.decodeUtf8(raw_closing, pi) catch return error.InvalidUtf8;
                 if (!uni.isWhitespace(d.cp)) return error.InvalidString;
-                try prefix_buf.appendSlice(self.alloc, raw_closing[pi .. pi + d.len]);
+                try prefix_buf.appendSlice(self.scratch, raw_closing[pi .. pi + d.len]);
                 pi += d.len;
             }
         }
         const prefix = prefix_buf.items;
 
         const content_lines = lines.items[0 .. lines.items.len - 1];
-
-        // Dedent each content line:
-        // - Whitespace-only lines become empty `""`.
-        // - Non-empty lines MUST start with exact `prefix`.
-        // - Re-join with `\n`.
         var dedented: std.ArrayListUnmanaged(u8) = .empty;
-        defer dedented.deinit(self.alloc);
-
         for (content_lines, 0..) |line, idx| {
-            if (idx > 0) try dedented.append(self.alloc, '\n');
-            if (isOnlyUnicodeSpace(line)) {
-                // Whitespace-only lines become empty lines
-                continue;
-            }
-            if (!std.mem.startsWith(u8, line, prefix)) {
-                return error.InvalidString;
-            }
-            try dedented.appendSlice(self.alloc, line[prefix.len..]);
+            if (idx > 0) try dedented.append(self.scratch, '\n');
+            if (isOnlyUnicodeSpace(line)) continue;
+            if (!std.mem.startsWith(u8, line, prefix)) return error.InvalidString;
+            try dedented.appendSlice(self.scratch, line[prefix.len..]);
         }
 
         if (is_raw) {
             return try self.alloc.dupe(u8, dedented.items);
         }
 
-        // Unescape the dedented content
         var sub = Parser{
             .alloc = self.alloc,
+            .scratch = self.scratch,
             .input = dedented.items,
             .pos = 0,
             .depth = self.depth,
             .node_count = self.node_count,
         };
         var out: std.ArrayListUnmanaged(u8) = .empty;
-        errdefer out.deinit(self.alloc);
         while (sub.pos < sub.input.len) {
             if (sub.input[sub.pos] == '\\') {
                 sub.pos += 1;
-                try sub.parseEscape(&out);
+                try sub.parseEscape(self.scratch, &out);
             } else {
-                try out.append(self.alloc, sub.input[sub.pos]);
+                try out.append(self.scratch, sub.input[sub.pos]);
                 sub.pos += 1;
             }
         }
-        return try out.toOwnedSlice(self.alloc);
+        return try self.alloc.dupe(u8, out.items);
     }
 
     fn isOnlyUnicodeSpace(s: []const u8) bool {
         var i: usize = 0;
         while (i < s.len) {
+            const b = s[i];
+            if (b == ' ' or b == '\t') {
+                i += 1;
+                continue;
+            }
+            if (b < 0x80) return false;
             const d = uni.decodeUtf8(s, i) catch return false;
             if (!uni.isWhitespace(d.cp)) return false;
             i += d.len;
@@ -720,11 +809,10 @@ const Parser = struct {
         return true;
     }
 
-    fn parseEscape(self: *Parser, out: *std.ArrayListUnmanaged(u8)) ParseError!void {
+    fn parseEscape(self: *Parser, buf_alloc: Allocator, out: *std.ArrayListUnmanaged(u8)) ParseError!void {
         if (self.pos >= self.input.len) return error.InvalidEscape;
         const d = self.peekCp() orelse return error.InvalidEscape;
 
-        // Whitespace escape: `\` followed by one or more unicode-space / newline
         if (uni.isWhitespace(d.cp) or uni.isNewline(d.cp)) {
             while (self.pos < self.input.len) {
                 const wd = self.peekCp() orelse break;
@@ -737,14 +825,14 @@ const Parser = struct {
 
         self.pos += 1;
         switch (d.cp) {
-            'n' => try out.append(self.alloc, '\n'),
-            'r' => try out.append(self.alloc, '\r'),
-            't' => try out.append(self.alloc, '\t'),
-            '\\' => try out.append(self.alloc, '\\'),
-            '"' => try out.append(self.alloc, '"'),
-            'b' => try out.append(self.alloc, 0x08),
-            'f' => try out.append(self.alloc, 0x0C),
-            's' => try out.append(self.alloc, ' '),
+            'n' => try out.append(buf_alloc, '\n'),
+            'r' => try out.append(buf_alloc, '\r'),
+            't' => try out.append(buf_alloc, '\t'),
+            '\\' => try out.append(buf_alloc, '\\'),
+            '"' => try out.append(buf_alloc, '"'),
+            'b' => try out.append(buf_alloc, 0x08),
+            'f' => try out.append(buf_alloc, 0x0C),
+            's' => try out.append(buf_alloc, ' '),
             'u' => {
                 if (self.peekByte() != '{') return error.InvalidEscape;
                 self.pos += 1;
@@ -765,11 +853,11 @@ const Parser = struct {
                     self.pos += 1;
                 }
                 if (digits == 0 or self.pos == hex_start or self.peekByte() != '}') return error.InvalidEscape;
-                self.pos += 1; // consume '}'
+                self.pos += 1;
                 if (val > 0x10FFFF or (val >= 0xD800 and val <= 0xDFFF)) return error.InvalidEscape;
                 var utf8_buf: [4]u8 = undefined;
                 const ulen = std.unicode.utf8Encode(@intCast(val), &utf8_buf) catch return error.InvalidEscape;
-                try out.appendSlice(self.alloc, utf8_buf[0..ulen]);
+                try out.appendSlice(buf_alloc, utf8_buf[0..ulen]);
             },
             else => return error.InvalidEscape,
         }
@@ -778,6 +866,12 @@ const Parser = struct {
     fn parseNumber(self: *Parser) ParseError!ast.NumberValue {
         const start = self.pos;
         while (self.pos < self.input.len) {
+            const b = self.input[self.pos];
+            if (b < 0x80) {
+                if (!isAsciiIdentChar(b)) break;
+                self.pos += 1;
+                continue;
+            }
             const d = self.peekCp() orelse break;
             if (!uni.isIdentChar(d.cp)) break;
             self.pos += d.len;
@@ -806,25 +900,52 @@ const Parser = struct {
             i += 2;
             if (i >= raw.len or raw[i] == '_') return error.InvalidNumber;
             const digits_raw = raw[i..];
-            // Validate all digits
-            var clean: std.ArrayListUnmanaged(u8) = .empty;
-            defer clean.deinit(self.alloc);
-            for (digits_raw) |ch| {
-                if (ch == '_') continue;
-                const d_ok = switch (radix) {
-                    2 => ch == '0' or ch == '1',
-                    8 => ch >= '0' and ch <= '7',
-                    16 => std.ascii.isHex(ch),
-                    else => false,
-                };
-                if (!d_ok) return error.InvalidNumber;
-                try clean.append(self.alloc, ch);
-            }
-            if (clean.items.len == 0) return error.InvalidNumber;
+            var stack_clean: [64]u8 = undefined;
+            const clean_slice: []const u8 = if (std.mem.indexOfScalar(u8, digits_raw, '_') == null) blk: {
+                if (digits_raw.len == 0 or digits_raw.len > limits.max_number_digits) return error.InvalidNumber;
+                for (digits_raw) |ch| {
+                    const d_ok = switch (radix) {
+                        2 => ch == '0' or ch == '1',
+                        8 => ch >= '0' and ch <= '7',
+                        16 => std.ascii.isHex(ch),
+                        else => false,
+                    };
+                    if (!d_ok) return error.InvalidNumber;
+                }
+                break :blk digits_raw;
+            } else blk: {
+                var clean_len: usize = 0;
+                var heap_clean: std.ArrayListUnmanaged(u8) = .empty;
+                var use_heap = false;
+                for (digits_raw) |ch| {
+                    if (ch == '_') continue;
+                    const d_ok = switch (radix) {
+                        2 => ch == '0' or ch == '1',
+                        8 => ch >= '0' and ch <= '7',
+                        16 => std.ascii.isHex(ch),
+                        else => false,
+                    };
+                    if (!d_ok) return error.InvalidNumber;
+                    if (clean_len >= limits.max_number_digits) return error.InvalidNumber;
+                    if (!use_heap and clean_len < stack_clean.len) {
+                        stack_clean[clean_len] = ch;
+                        clean_len += 1;
+                    } else {
+                        if (!use_heap) {
+                            try heap_clean.appendSlice(self.scratch, stack_clean[0..clean_len]);
+                            use_heap = true;
+                        }
+                        try heap_clean.append(self.scratch, ch);
+                        clean_len += 1;
+                    }
+                }
+                if (clean_len == 0) return error.InvalidNumber;
+                break :blk if (use_heap) heap_clean.items else stack_clean[0..clean_len];
+            };
 
-            const dec_str = try radixToDecimalAlloc(self.alloc, clean.items, radix, negative);
+            const dec_str = try radixToDecimalAlloc(self.alloc, self.scratch, clean_slice, radix, negative);
             const as_i64 = std.fmt.parseInt(i64, dec_str, 10) catch null;
-            const as_f64 = std.fmt.parseFloat(f64, dec_str) catch 0.0;
+            const as_f64: f64 = if (as_i64) |v| @floatFromInt(v) else (std.fmt.parseFloat(f64, dec_str) catch 0.0);
             return .{
                 .canonical = dec_str,
                 .as_i64 = as_i64,
@@ -834,34 +955,36 @@ const Parser = struct {
         }
 
         // Decimal integer or float
-        // Integer part: must start with digit
         if (!std.ascii.isDigit(raw[i])) return error.InvalidNumber;
-        var int_digits: std.ArrayListUnmanaged(u8) = .empty;
-        defer int_digits.deinit(self.alloc);
-        while (i < raw.len and (std.ascii.isDigit(raw[i]) or raw[i] == '_')) {
-            if (raw[i] != '_') try int_digits.append(self.alloc, raw[i]);
-            i += 1;
+        var int_stack: [64]u8 = undefined;
+        const int_start = i;
+        var int_has_us = false;
+        while (i < raw.len and (std.ascii.isDigit(raw[i]) or raw[i] == '_')) : (i += 1) {
+            if (raw[i] == '_') int_has_us = true;
         }
+        const int_slice = try stripUnderscoresDigitSlice(raw[int_start..i], int_has_us, &int_stack, self.scratch);
 
         var is_float = false;
         var has_frac = false;
-        var frac_digits: std.ArrayListUnmanaged(u8) = .empty;
-        defer frac_digits.deinit(self.alloc);
+        var frac_stack: [64]u8 = undefined;
+        var frac_slice: []const u8 = "";
         if (i < raw.len and raw[i] == '.') {
             is_float = true;
             has_frac = true;
             i += 1;
             if (i >= raw.len or !std.ascii.isDigit(raw[i])) return error.InvalidNumber;
-            while (i < raw.len and (std.ascii.isDigit(raw[i]) or raw[i] == '_')) {
-                if (raw[i] != '_') try frac_digits.append(self.alloc, raw[i]);
-                i += 1;
+            const frac_start = i;
+            var frac_has_us = false;
+            while (i < raw.len and (std.ascii.isDigit(raw[i]) or raw[i] == '_')) : (i += 1) {
+                if (raw[i] == '_') frac_has_us = true;
             }
+            frac_slice = try stripUnderscoresDigitSlice(raw[frac_start..i], frac_has_us, &frac_stack, self.scratch);
         }
 
         var has_exp = false;
         var exp_neg = false;
-        var exp_digits: std.ArrayListUnmanaged(u8) = .empty;
-        defer exp_digits.deinit(self.alloc);
+        var exp_stack: [64]u8 = undefined;
+        var exp_slice: []const u8 = "";
         if (i < raw.len and (raw[i] == 'e' or raw[i] == 'E')) {
             is_float = true;
             has_exp = true;
@@ -871,28 +994,29 @@ const Parser = struct {
                 i += 1;
             }
             if (i >= raw.len or !std.ascii.isDigit(raw[i])) return error.InvalidNumber;
-            while (i < raw.len and (std.ascii.isDigit(raw[i]) or raw[i] == '_')) {
-                if (raw[i] != '_') try exp_digits.append(self.alloc, raw[i]);
-                i += 1;
+            const exp_start = i;
+            var exp_has_us = false;
+            while (i < raw.len and (std.ascii.isDigit(raw[i]) or raw[i] == '_')) : (i += 1) {
+                if (raw[i] == '_') exp_has_us = true;
             }
+            exp_slice = try stripUnderscoresDigitSlice(raw[exp_start..i], exp_has_us, &exp_stack, self.scratch);
         }
 
         if (i != raw.len) return error.InvalidNumber;
 
-        // Build canonical decimal string
         const canonical = try formatCanonicalDecimal(
             self.alloc,
             negative,
-            int_digits.items,
+            int_slice,
             has_frac,
-            frac_digits.items,
+            frac_slice,
             has_exp,
             exp_neg,
-            exp_digits.items,
+            exp_slice,
             is_float,
         );
         const as_i64 = if (!is_float) std.fmt.parseInt(i64, canonical, 10) catch null else null;
-        const as_f64 = std.fmt.parseFloat(f64, canonical) catch 0.0;
+        const as_f64: f64 = if (as_i64) |v| @floatFromInt(v) else (std.fmt.parseFloat(f64, canonical) catch 0.0);
         return .{
             .canonical = canonical,
             .as_i64 = as_i64,
@@ -902,12 +1026,10 @@ const Parser = struct {
     }
 };
 
-/// Arbitrary-precision radix (2/8/16) to canonical base-10 integer string.
-fn radixToDecimalAlloc(alloc: Allocator, digits: []const u8, radix: u8, negative: bool) ![]u8 {
-    // Store decimal digits in little-endian order
+/// Bounded radix (2/8/16) to canonical base-10 integer string using scratch for working digits.
+fn radixToDecimalAlloc(out_alloc: Allocator, scratch: Allocator, digits: []const u8, radix: u8, negative: bool) ![]u8 {
     var dec: std.ArrayListUnmanaged(u8) = .empty;
-    defer dec.deinit(alloc);
-    try dec.append(alloc, 0);
+    try dec.append(scratch, 0);
 
     for (digits) |ch| {
         const dval: u16 = switch (ch) {
@@ -923,32 +1045,66 @@ fn radixToDecimalAlloc(alloc: Allocator, digits: []const u8, radix: u8, negative
             carry = v / 10;
         }
         while (carry > 0) {
-            try dec.append(alloc, @intCast(carry % 10));
+            try dec.append(scratch, @intCast(carry % 10));
             carry /= 10;
         }
     }
 
-    // Trim leading zeros (keeping at least one '0')
     while (dec.items.len > 1 and dec.items[dec.items.len - 1] == 0) {
         _ = dec.pop();
     }
 
     const is_zero = dec.items.len == 1 and dec.items[0] == 0;
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer out.deinit(alloc);
-    if (negative and !is_zero) try out.append(alloc, '-');
+    const total_len = dec.items.len + @as(usize, if (negative and !is_zero) 1 else 0);
+    const out = try out_alloc.alloc(u8, total_len);
+    var idx: usize = 0;
+    if (negative and !is_zero) {
+        out[idx] = '-';
+        idx += 1;
+    }
     var k: usize = dec.items.len;
     while (k > 0) {
         k -= 1;
-        try out.append(alloc, '0' + dec.items[k]);
+        out[idx] = '0' + dec.items[k];
+        idx += 1;
     }
-    return try out.toOwnedSlice(alloc);
+    return out;
 }
 
-/// Formats a parsed KDL decimal/float into canonical KDL v2.0.0 output
-/// (preserving arbitrary precision & exponents, e.g. `1.23E+1000`, `1.0E+10`, `-1.0`, `0.0`).
+fn stripUnderscoresDigitSlice(
+    raw_part: []const u8,
+    has_us: bool,
+    stack_buf: *[64]u8,
+    scratch: Allocator,
+) ParseError![]const u8 {
+    if (!has_us) {
+        if (raw_part.len > limits.max_number_digits) return error.InvalidNumber;
+        return raw_part;
+    }
+    var len: usize = 0;
+    var heap_buf: std.ArrayListUnmanaged(u8) = .empty;
+    var use_heap = false;
+    for (raw_part) |ch| {
+        if (ch == '_') continue;
+        if (len >= limits.max_number_digits) return error.InvalidNumber;
+        if (!use_heap and len < stack_buf.len) {
+            stack_buf[len] = ch;
+            len += 1;
+        } else {
+            if (!use_heap) {
+                try heap_buf.appendSlice(scratch, stack_buf[0..len]);
+                use_heap = true;
+            }
+            try heap_buf.append(scratch, ch);
+            len += 1;
+        }
+    }
+    return if (use_heap) heap_buf.items else stack_buf[0..len];
+}
+
+/// Single-allocation exact-length canonical decimal/float formatter (zero dead arena bytes).
 fn formatCanonicalDecimal(
-    alloc: Allocator,
+    out_alloc: Allocator,
     negative: bool,
     int_digits: []const u8,
     has_frac: bool,
@@ -958,45 +1114,63 @@ fn formatCanonicalDecimal(
     exp_digits: []const u8,
     is_float: bool,
 ) ![]u8 {
-    // Strip leading zeros on integer part
     var int_trim = std.mem.trimStart(u8, int_digits, "0");
     if (int_trim.len == 0) int_trim = "0";
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer out.deinit(alloc);
-
     if (!is_float) {
-        if (negative and !std.mem.eql(u8, int_trim, "0")) {
-            try out.append(alloc, '-');
+        const emit_neg = negative and !std.mem.eql(u8, int_trim, "0");
+        const exact_len = int_trim.len + @as(usize, if (emit_neg) 1 else 0);
+        const out = try out_alloc.alloc(u8, exact_len);
+        var idx: usize = 0;
+        if (emit_neg) {
+            out[idx] = '-';
+            idx += 1;
         }
-        try out.appendSlice(alloc, int_trim);
-        return try out.toOwnedSlice(alloc);
+        @memcpy(out[idx .. idx + int_trim.len], int_trim);
+        return out;
     }
 
-    // Float formatting:
-    // Strip trailing zeros from fraction (keep at least one '0')
     var frac_trim = std.mem.trimEnd(u8, frac_digits, "0");
     if (frac_trim.len == 0) frac_trim = "0";
 
-    if (negative) try out.append(alloc, '-');
-
     if (!has_exp) {
-        try out.appendSlice(alloc, int_trim);
-        try out.append(alloc, '.');
-        try out.appendSlice(alloc, frac_trim);
-        return try out.toOwnedSlice(alloc);
+        const exact_len = @as(usize, if (negative) 1 else 0) + int_trim.len + 1 + frac_trim.len;
+        const out = try out_alloc.alloc(u8, exact_len);
+        var idx: usize = 0;
+        if (negative) {
+            out[idx] = '-';
+            idx += 1;
+        }
+        @memcpy(out[idx .. idx + int_trim.len], int_trim);
+        idx += int_trim.len;
+        out[idx] = '.';
+        idx += 1;
+        @memcpy(out[idx .. idx + frac_trim.len], frac_trim);
+        return out;
     }
 
     var exp_trim = std.mem.trimStart(u8, exp_digits, "0");
     if (exp_trim.len == 0) exp_trim = "0";
-
-    try out.appendSlice(alloc, int_trim);
-    if (has_frac) {
-        try out.append(alloc, '.');
-        try out.appendSlice(alloc, frac_trim);
+    const frac_part_len: usize = if (has_frac) 1 + frac_trim.len else 0;
+    const exact_len = @as(usize, if (negative) 1 else 0) + int_trim.len + frac_part_len + 2 + exp_trim.len;
+    const out = try out_alloc.alloc(u8, exact_len);
+    var idx: usize = 0;
+    if (negative) {
+        out[idx] = '-';
+        idx += 1;
     }
-    try out.append(alloc, 'E');
-    try out.append(alloc, if (exp_neg and !std.mem.eql(u8, exp_trim, "0")) '-' else '+');
-    try out.appendSlice(alloc, exp_trim);
-    return try out.toOwnedSlice(alloc);
+    @memcpy(out[idx .. idx + int_trim.len], int_trim);
+    idx += int_trim.len;
+    if (has_frac) {
+        out[idx] = '.';
+        idx += 1;
+        @memcpy(out[idx .. idx + frac_trim.len], frac_trim);
+        idx += frac_trim.len;
+    }
+    out[idx] = 'E';
+    idx += 1;
+    out[idx] = if (exp_neg and !std.mem.eql(u8, exp_trim, "0")) '-' else '+';
+    idx += 1;
+    @memcpy(out[idx .. idx + exp_trim.len], exp_trim);
+    return out;
 }

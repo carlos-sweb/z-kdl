@@ -45,6 +45,19 @@ int main(void) {
     const char *bad = "node true\n";
     assert(zkdl_parse(bad, strlen(bad)) == NULL);
 
+    /* FFI boundary safety: NULL with len > 0 must return NULL; free({NULL, 10}) must be safe */
+    assert(zkdl_parse(NULL, 10) == NULL);
+    zkdl_str_t bad_str = { NULL, 10 };
+    zkdl_string_free(bad_str);
+
+    /* Huge indent_spaces must clamp safely without overflow */
+    ZKdlDocument *d2 = zkdl_parse("a { b; }", 8);
+    assert(d2 != NULL);
+    zkdl_str_t clamped = zkdl_stringify(d2, (size_t)-1);
+    assert(clamped.ptr != NULL && clamped.len > 0 && clamped.len < 256);
+    zkdl_string_free(clamped);
+    zkdl_free(d2);
+
     printf("z-kdl C-ABI assertions OK!\n");
     return 0;
 }

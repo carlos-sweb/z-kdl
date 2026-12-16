@@ -58,3 +58,35 @@ test "reject bare v1 keywords and disallowed control characters" {
     try testing.expectError(error.InvalidIdentifier, zkdl.parse(alloc, "node null"));
     try testing.expectError(error.DisallowedCodePoint, zkdl.parse(alloc, "node \"\x00\""));
 }
+
+test "hardening: reject oversized radix literals, clamp stringify indent, and handle many props O(1)" {
+    const alloc = testing.allocator;
+
+    // 1. Oversized hex literal (> max_number_digits) is rejected before O(N^2) work
+    var big_hex = try alloc.alloc(u8, zkdl.limits.max_number_digits + 16);
+    defer alloc.free(big_hex);
+    @memcpy(big_hex[0..7], "num 0x1");
+    @memset(big_hex[7..], 'f');
+    try testing.expectError(error.InvalidNumber, zkdl.parse(alloc, big_hex));
+
+    // 2. Huge indent_spaces is safely clamped instead of overflowing
+    var doc = try zkdl.parse(alloc, "a { b; }");
+    defer doc.deinit();
+    const s = try zkdl.stringify(alloc, &doc, .{ .indent_spaces = std.math.maxInt(usize) });
+    defer alloc.free(s);
+    try testing.expect(s.len > 0 and s.len < 256);
+
+    // 3. Large property map O(1) insertion + last-wins
+    var prop_src: std.ArrayListUnmanaged(u8) = .empty;
+    defer prop_src.deinit(alloc);
+    try prop_src.appendSlice(alloc, "cfg");
+    for (0..1000) |idx| {
+        var buf: [32]u8 = undefined;
+        const kv = std.fmt.bufPrint(&buf, " k{d}={d}", .{ idx, idx }) catch unreachable;
+        try prop_src.appendSlice(alloc, kv);
+    }
+    var pdoc = try zkdl.parse(alloc, prop_src.items);
+    defer pdoc.deinit();
+    try testing.expectEqual(@as(usize, 1000), pdoc.nodes.items[0].props.count());
+    try testing.expectEqual(@as(i64, 999), pdoc.nodes.items[0].getProp("k999").?.payload.number.as_i64.?);
+}

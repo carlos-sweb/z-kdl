@@ -5,7 +5,7 @@ const zkdl = @import("root.zig");
 const alloc = std.heap.smp_allocator;
 
 pub const ZKdlStr = extern struct {
-    ptr: [*]const u8,
+    ptr: ?[*]const u8,
     len: usize,
 };
 
@@ -28,6 +28,8 @@ pub export fn zkdl_version() callconv(.c) [*:0]const u8 {
 }
 
 pub export fn zkdl_parse(input: ?[*]const u8, input_len: usize) callconv(.c) ?*zkdl.Document {
+    // Reject NULL pointer with non-zero length at FFI boundary
+    if (input == null and input_len > 0) return null;
     const slice: []const u8 = if (input) |p| p[0..input_len] else "";
     const doc_ptr = alloc.create(zkdl.Document) catch return null;
     doc_ptr.* = zkdl.parse(alloc, slice) catch {
@@ -45,15 +47,17 @@ pub export fn zkdl_free(doc: ?*zkdl.Document) callconv(.c) void {
 
 pub export fn zkdl_stringify(doc: ?*const zkdl.Document, indent_spaces: usize) callconv(.c) ZKdlStr {
     const d = doc orelse return empty_str;
+    const clamped = if (indent_spaces == 0) 4 else @min(indent_spaces, zkdl.limits.max_indent_spaces);
     const s = zkdl.stringify(alloc, d, .{
-        .indent_spaces = if (indent_spaces == 0) 4 else indent_spaces,
+        .indent_spaces = clamped,
     }) catch return empty_str;
-    return .{ .ptr = s.ptr, .len = s.len };
+    return if (s.len == 0) empty_str else .{ .ptr = s.ptr, .len = s.len };
 }
 
 pub export fn zkdl_string_free(s: ZKdlStr) callconv(.c) void {
+    const p = s.ptr orelse return;
     if (s.len == 0) return;
-    alloc.free(s.ptr[0..s.len]);
+    alloc.free(p[0..s.len]);
 }
 
 pub export fn zkdl_doc_node_count(doc: ?*const zkdl.Document) callconv(.c) usize {
@@ -84,7 +88,7 @@ pub export fn zkdl_node_arg_count(node: ?*const zkdl.Node) callconv(.c) usize {
 
 pub export fn zkdl_node_prop_count(node: ?*const zkdl.Node) callconv(.c) usize {
     const n = node orelse return 0;
-    return n.props.items.len;
+    return n.props.count();
 }
 
 pub export fn zkdl_node_child_count(node: ?*const zkdl.Node) callconv(.c) usize {
@@ -172,42 +176,42 @@ pub export fn zkdl_node_arg_f64(node: ?*const zkdl.Node, index: usize) callconv(
 
 pub export fn zkdl_node_prop_key(node: ?*const zkdl.Node, index: usize) callconv(.c) ZKdlStr {
     const n = node orelse return empty_str;
-    if (index >= n.props.items.len) return empty_str;
-    return toStr(n.props.items[index].key);
+    if (index >= n.props.count()) return empty_str;
+    return toStr(n.props.keys()[index]);
 }
 
 pub export fn zkdl_node_prop_kind(node: ?*const zkdl.Node, index: usize) callconv(.c) u32 {
     const n = node orelse return @backingInt(zkdl.ValueKind.null_val);
-    if (index >= n.props.items.len) return @backingInt(zkdl.ValueKind.null_val);
-    return @backingInt(n.props.items[index].value.kind());
+    if (index >= n.props.count()) return @backingInt(zkdl.ValueKind.null_val);
+    return @backingInt(n.props.values()[index].kind());
 }
 
 pub export fn zkdl_node_prop_type(node: ?*const zkdl.Node, index: usize) callconv(.c) ZKdlStr {
     const n = node orelse return empty_str;
-    if (index >= n.props.items.len) return empty_str;
-    return toOptStr(n.props.items[index].value.type_annotation);
+    if (index >= n.props.count()) return empty_str;
+    return toOptStr(n.props.values()[index].type_annotation);
 }
 
 pub export fn zkdl_node_prop_str(node: ?*const zkdl.Node, index: usize) callconv(.c) ZKdlStr {
     const n = node orelse return empty_str;
-    if (index >= n.props.items.len) return empty_str;
-    return valStr(n.props.items[index].value);
+    if (index >= n.props.count()) return empty_str;
+    return valStr(n.props.values()[index]);
 }
 
 pub export fn zkdl_node_prop_bool(node: ?*const zkdl.Node, index: usize) callconv(.c) bool {
     const n = node orelse return false;
-    if (index >= n.props.items.len) return false;
-    return valBool(n.props.items[index].value);
+    if (index >= n.props.count()) return false;
+    return valBool(n.props.values()[index]);
 }
 
 pub export fn zkdl_node_prop_i64(node: ?*const zkdl.Node, index: usize) callconv(.c) i64 {
     const n = node orelse return 0;
-    if (index >= n.props.items.len) return 0;
-    return valI64(n.props.items[index].value);
+    if (index >= n.props.count()) return 0;
+    return valI64(n.props.values()[index]);
 }
 
 pub export fn zkdl_node_prop_f64(node: ?*const zkdl.Node, index: usize) callconv(.c) f64 {
     const n = node orelse return 0.0;
-    if (index >= n.props.items.len) return 0.0;
-    return valF64(n.props.items[index].value);
+    if (index >= n.props.count()) return 0.0;
+    return valF64(n.props.values()[index]);
 }

@@ -18,5 +18,5 @@ pub const StringifyOptions = serializer.StringifyOptions;
 pub const parse = parser.parse;
 pub const stringify = serializer.stringify;
 
-pub const version = "0.1.0";
+pub const version = "0.1.1";
 pub const abi_version: u32 = 1;

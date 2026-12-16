@@ -60,25 +60,17 @@ pub const Node = struct {
     name: []const u8,
     type_annotation: ?[]const u8 = null,
     args: std.ArrayListUnmanaged(Value) = .empty,
-    props: std.ArrayListUnmanaged(Property) = .empty,
+    /// O(1) insertion/lookup preserving insertion order (KDL v2.0.0 duplicate-last-wins).
+    props: std.StringArrayHashMapUnmanaged(Value) = .empty,
     children: std.ArrayListUnmanaged(*Node) = .empty,
 
-    /// Sets or replaces a property (KDL v2.0.0 duplicate-property last-wins).
+    /// Sets or replaces a property in O(1) amortized time (KDL v2.0.0 last-wins).
     pub fn setProp(self: *Node, alloc: Allocator, key: []const u8, value: Value) !void {
-        for (self.props.items) |*p| {
-            if (std.mem.eql(u8, p.key, key)) {
-                p.value = value;
-                return;
-            }
-        }
-        try self.props.append(alloc, .{ .key = key, .value = value });
+        try self.props.put(alloc, key, value);
     }
 
     pub fn getProp(self: *const Node, key: []const u8) ?Value {
-        for (self.props.items) |p| {
-            if (std.mem.eql(u8, p.key, key)) return p.value;
-        }
-        return null;
+        return self.props.get(key);
     }
 };
 

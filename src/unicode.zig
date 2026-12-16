@@ -1,9 +1,35 @@
-//! Exact KDL v2.0.0 Unicode character classification and UTF-8 decoding.
+//! Exact KDL v2.0.0 Unicode character classification, comptime ASCII LUTs, and UTF-8 decoding.
 const std = @import("std");
 
 pub const Decoded = struct {
     cp: u21,
     len: u3,
+};
+
+/// Branchless comptime lookup table for valid ASCII identifier characters
+/// (valid after `validateInput` has screened disallowed control code points).
+pub const ASCII_IDENT_TABLE: [128]bool = blk: {
+    var tbl: [128]bool = @splat(true);
+    for (0..128) |b| {
+        const cp: u21 = @intCast(b);
+        if (isDisallowedCodePoint(cp) or isWhitespace(cp) or isNewline(cp)) {
+            tbl[b] = false;
+        }
+    }
+    for ([_]u8{ '(', ')', '{', '}', '[', ']', '/', '\\', '"', '#', ';', '=' }) |ch| {
+        tbl[ch] = false;
+    }
+    break :blk tbl;
+};
+
+/// Branchless comptime lookup table for ASCII newline characters (`\n`, `\v`, `\f`, `\r`).
+pub const ASCII_NEWLINE_TABLE: [128]bool = blk: {
+    var tbl: [128]bool = @splat(false);
+    tbl[0x0A] = true; // LF
+    tbl[0x0B] = true; // VT
+    tbl[0x0C] = true; // FF
+    tbl[0x0D] = true; // CR
+    break :blk tbl;
 };
 
 /// Decodes one UTF-8 scalar value at `input[pos..]`, rejecting invalid UTF-8
@@ -68,38 +94,49 @@ pub inline fn isNewline(cp: u21) bool {
 
 /// KDL v2.0.0 `identifier-char`: any allowed scalar except ws, newline, and syntax delimiters.
 pub inline fn isIdentChar(cp: u21) bool {
+    if (cp < 0x80) return ASCII_IDENT_TABLE[@intCast(cp)];
     if (isDisallowedCodePoint(cp) or isWhitespace(cp) or isNewline(cp)) return false;
-    return switch (cp) {
-        '(', ')', '{', '}', '[', ']', '/', '\\', '"', '#', ';', '=' => false,
-        else => true,
-    };
+    return true;
+}
+
+/// Lightweight check for bare identifier prefix & forbidden keywords (for callers
+/// that have already verified every code point is a valid identifier character).
+pub inline fn isAllowedBareIdentifierPrefixAndKeyword(s: []const u8) bool {
+    if (s.len == 0) return false;
+    if (s.len <= 5) {
+        if (std.mem.eql(u8, s, "true") or
+            std.mem.eql(u8, s, "false") or
+            std.mem.eql(u8, s, "null") or
+            std.mem.eql(u8, s, "inf") or
+            std.mem.eql(u8, s, "-inf") or
+            std.mem.eql(u8, s, "nan"))
+        {
+            return false;
+        }
+    }
+
+    const b0 = s[0];
+    if (b0 >= '0' and b0 <= '9') return false;
+    if (b0 == '.' and s.len >= 2 and s[1] >= '0' and s[1] <= '9') return false;
+    if ((b0 == '+' or b0 == '-') and s.len >= 2) {
+        if (s[1] >= '0' and s[1] <= '9') return false;
+        if (s[1] == '.' and s.len >= 3 and s[2] >= '0' and s[2] <= '9') return false;
+    }
+    return true;
 }
 
 /// True if `s` is a valid KDL v2.0.0 unambiguous bare identifier string.
 pub fn isValidBareIdentifier(s: []const u8) bool {
-    if (s.len == 0) return false;
-    // Forbidden bare keywords in KDL v2.0.0
-    if (std.mem.eql(u8, s, "true") or
-        std.mem.eql(u8, s, "false") or
-        std.mem.eql(u8, s, "null") or
-        std.mem.eql(u8, s, "inf") or
-        std.mem.eql(u8, s, "-inf") or
-        std.mem.eql(u8, s, "nan"))
-    {
-        return false;
-    }
-
-    // Cannot look like a number: [+-]?[0-9] or [+-]?\.[0-9]
-    const b0 = s[0];
-    if (std.ascii.isDigit(b0)) return false;
-    if (b0 == '.' and s.len >= 2 and std.ascii.isDigit(s[1])) return false;
-    if ((b0 == '+' or b0 == '-') and s.len >= 2) {
-        if (std.ascii.isDigit(s[1])) return false;
-        if (s[1] == '.' and s.len >= 3 and std.ascii.isDigit(s[2])) return false;
-    }
+    if (!isAllowedBareIdentifierPrefixAndKeyword(s)) return false;
 
     var pos: usize = 0;
     while (pos < s.len) {
+        const b = s[pos];
+        if (b < 0x80) {
+            if (!ASCII_IDENT_TABLE[b]) return false;
+            pos += 1;
+            continue;
+        }
         const d = decodeUtf8(s, pos) catch return false;
         if (!isIdentChar(d.cp)) return false;
         pos += d.len;
