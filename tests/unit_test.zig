@@ -90,3 +90,32 @@ test "hardening: reject oversized radix literals, clamp stringify indent, and ha
     try testing.expectEqual(@as(usize, 1000), pdoc.nodes.items[0].props.count());
     try testing.expectEqual(@as(i64, 999), pdoc.nodes.items[0].getProp("k999").?.payload.number.as_i64.?);
 }
+
+test "KDL v2.0.0 slashdash zero-space and non-slashdash spacing rules" {
+    const alloc = testing.allocator;
+
+    // KDL v2.0.0 official spec allows zero space before slashdash for args, props, and children
+    // (see kdl-org/kdl tests: zero_space_before_slashdash_{arg,prop,children}.kdl)
+    {
+        var d0 = try zkdl.parse(alloc, "node \"string\"/-1/-foo=1/-{}");
+        defer d0.deinit();
+        try testing.expectEqual(@as(usize, 1), d0.nodes.items.len);
+        try testing.expectEqualStrings("node", d0.nodes.items[0].name);
+        try testing.expectEqual(@as(usize, 1), d0.nodes.items[0].args.items.len);
+        try testing.expectEqualStrings("string", d0.nodes.items[0].args.items[0].payload.string);
+        try testing.expectEqual(@as(usize, 0), d0.nodes.items[0].props.count());
+        try testing.expectEqual(@as(usize, 0), d0.nodes.items[0].children.items.len);
+    }
+
+    // Non-slashdashed entries STILL require node-space separation
+    try testing.expectError(error.UnexpectedToken, zkdl.parse(alloc, "node \"a\"\"b\""));
+
+    // Slashdashed arg/prop WITH preceding space is allowed
+    {
+        var d2 = try zkdl.parse(alloc, "node /-1 /-a=1 2");
+        defer d2.deinit();
+        try testing.expectEqual(@as(usize, 1), d2.nodes.items.len);
+        try testing.expectEqual(@as(usize, 1), d2.nodes.items[0].args.items.len);
+        try testing.expectEqual(@as(i64, 2), d2.nodes.items[0].args.items[0].payload.number.as_i64.?);
+    }
+}

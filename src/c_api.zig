@@ -3,6 +3,8 @@ const std = @import("std");
 const zkdl = @import("root.zig");
 
 const alloc = std.heap.smp_allocator;
+const INVALID_INDEX: usize = std.math.maxInt(usize);
+const INVALID_KIND: u32 = std.math.maxInt(u32);
 
 pub const ZKdlStr = extern struct {
     ptr: ?[*]const u8,
@@ -10,13 +12,14 @@ pub const ZKdlStr = extern struct {
 };
 
 const empty_str: ZKdlStr = .{ .ptr = "", .len = 0 };
+const null_str: ZKdlStr = .{ .ptr = null, .len = 0 };
 
 fn toStr(s: []const u8) ZKdlStr {
     return if (s.len == 0) empty_str else .{ .ptr = s.ptr, .len = s.len };
 }
 
 fn toOptStr(opt: ?[]const u8) ZKdlStr {
-    return if (opt) |s| toStr(s) else empty_str;
+    return if (opt) |s| toStr(s) else null_str;
 }
 
 pub export fn zkdl_abi_version() callconv(.c) u32 {
@@ -46,11 +49,11 @@ pub export fn zkdl_free(doc: ?*zkdl.Document) callconv(.c) void {
 }
 
 pub export fn zkdl_stringify(doc: ?*const zkdl.Document, indent_spaces: usize) callconv(.c) ZKdlStr {
-    const d = doc orelse return empty_str;
+    const d = doc orelse return null_str;
     const clamped = if (indent_spaces == 0) 4 else @min(indent_spaces, zkdl.limits.max_indent_spaces);
     const s = zkdl.stringify(alloc, d, .{
         .indent_spaces = clamped,
-    }) catch return empty_str;
+    }) catch return null_str;
     return if (s.len == 0) empty_str else .{ .ptr = s.ptr, .len = s.len };
 }
 
@@ -77,7 +80,7 @@ pub export fn zkdl_node_name(node: ?*const zkdl.Node) callconv(.c) ZKdlStr {
 }
 
 pub export fn zkdl_node_type(node: ?*const zkdl.Node) callconv(.c) ZKdlStr {
-    const n = node orelse return empty_str;
+    const n = node orelse return null_str;
     return toOptStr(n.type_annotation);
 }
 
@@ -139,14 +142,14 @@ fn valF64(v: zkdl.Value) f64 {
 }
 
 pub export fn zkdl_node_arg_kind(node: ?*const zkdl.Node, index: usize) callconv(.c) u32 {
-    const n = node orelse return @backingInt(zkdl.ValueKind.null_val);
-    if (index >= n.args.items.len) return @backingInt(zkdl.ValueKind.null_val);
+    const n = node orelse return INVALID_KIND;
+    if (index >= n.args.items.len) return INVALID_KIND;
     return @backingInt(n.args.items[index].kind());
 }
 
 pub export fn zkdl_node_arg_type(node: ?*const zkdl.Node, index: usize) callconv(.c) ZKdlStr {
-    const n = node orelse return empty_str;
-    if (index >= n.args.items.len) return empty_str;
+    const n = node orelse return null_str;
+    if (index >= n.args.items.len) return null_str;
     return toOptStr(n.args.items[index].type_annotation);
 }
 
@@ -174,6 +177,17 @@ pub export fn zkdl_node_arg_f64(node: ?*const zkdl.Node, index: usize) callconv(
     return valF64(n.args.items[index]);
 }
 
+pub export fn zkdl_node_prop_index(
+    node: ?*const zkdl.Node,
+    key: ?[*]const u8,
+    key_len: usize,
+) callconv(.c) usize {
+    const n = node orelse return INVALID_INDEX;
+    if (key == null and key_len > 0) return INVALID_INDEX;
+    const key_slice: []const u8 = if (key) |p| p[0..key_len] else "";
+    return n.props.getIndex(key_slice) orelse INVALID_INDEX;
+}
+
 pub export fn zkdl_node_prop_key(node: ?*const zkdl.Node, index: usize) callconv(.c) ZKdlStr {
     const n = node orelse return empty_str;
     if (index >= n.props.count()) return empty_str;
@@ -181,14 +195,14 @@ pub export fn zkdl_node_prop_key(node: ?*const zkdl.Node, index: usize) callconv
 }
 
 pub export fn zkdl_node_prop_kind(node: ?*const zkdl.Node, index: usize) callconv(.c) u32 {
-    const n = node orelse return @backingInt(zkdl.ValueKind.null_val);
-    if (index >= n.props.count()) return @backingInt(zkdl.ValueKind.null_val);
+    const n = node orelse return INVALID_KIND;
+    if (index >= n.props.count()) return INVALID_KIND;
     return @backingInt(n.props.values()[index].kind());
 }
 
 pub export fn zkdl_node_prop_type(node: ?*const zkdl.Node, index: usize) callconv(.c) ZKdlStr {
-    const n = node orelse return empty_str;
-    if (index >= n.props.count()) return empty_str;
+    const n = node orelse return null_str;
+    if (index >= n.props.count()) return null_str;
     return toOptStr(n.props.values()[index].type_annotation);
 }
 

@@ -52,7 +52,9 @@ pub fn build(b: *std.Build) void {
             .linkage = .dynamic,
             .root_module = mod,
         });
-        lib.installHeader(b.path("include/zkdl.h"), "zkdl.h");
+        if (!build_static) {
+            lib.installHeader(b.path("include/zkdl.h"), "zkdl.h");
+        }
         const inst = b.addInstallArtifact(lib, .{});
         lib_step.dependOn(&inst.step);
         b.getInstallStep().dependOn(&inst.step);
@@ -108,7 +110,7 @@ pub fn build(b: *std.Build) void {
     });
     c_mod.addCSourceFile(.{
         .file = b.path("tests/c_abi_test.c"),
-        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror" },
     });
     c_mod.addIncludePath(b.path("include"));
     const c_exe = b.addExecutable(.{
