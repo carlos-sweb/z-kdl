@@ -103,20 +103,51 @@ int main(void) {
     zkdl_string_free(empty_out);
     zkdl_free(empty_doc);
 
-    /* Invalid KDL must return NULL */
-    const char *bad = "node true\n";
+    /* Invalid KDL must return NULL and populate thread-local diagnostic */
+    const char *bad = "ok 1\nnode true\n";
     CHECK(zkdl_parse(bad, strlen(bad)) == NULL);
+    CHECK(zkdl_last_error_code() == ZKDL_ERR_INVALID_IDENTIFIER);
+    CHECK(strcmp(zkdl_error_name(ZKDL_ERR_INVALID_IDENTIFIER), "INVALID_IDENTIFIER") == 0);
+    CHECK(strstr(zkdl_last_error_message(), "INVALID_IDENTIFIER") != NULL);
 
-    /* FFI boundary safety: NULL with len > 0 must return NULL; free({NULL, 10}) must be safe */
+    zkdl_error_info_t info;
+    CHECK(zkdl_last_error_info(&info) == true);
+    CHECK(info.code == ZKDL_ERR_INVALID_IDENTIFIER);
+    CHECK(strcmp(info.name, "INVALID_IDENTIFIER") == 0);
+    CHECK(info.line == 2);
+    CHECK(info.column >= 6);
+    CHECK(info.offset >= 10);
+    CHECK(zkdl_last_error_info(NULL) == false);
+
+    /* zkdl_validate clears last_err on valid input and populates it on invalid input */
+    CHECK(zkdl_validate("a 1\n", 4) == true);
+    CHECK(zkdl_last_error_code() == ZKDL_ERR_OK);
+    CHECK(zkdl_last_error_info(&info) == false);
+    CHECK(strcmp(zkdl_last_error_message(), "") == 0);
+
+    const char *unclosed = "parent {\n  child 1\n";
+    CHECK(zkdl_validate(unclosed, strlen(unclosed)) == false);
+    CHECK(zkdl_last_error_code() == ZKDL_ERR_UNCLOSED_BLOCK);
+    CHECK(zkdl_last_error_info(&info) == true);
+    CHECK(strcmp(info.name, "UNCLOSED_BLOCK") == 0);
+
+    /* FFI boundary safety: NULL with len > 0 sets INVALID_ARGUMENT; free({NULL, 10}) is safe */
     CHECK(zkdl_parse(NULL, 10) == NULL);
+    CHECK(zkdl_last_error_code() == ZKDL_ERR_INVALID_ARGUMENT);
+    CHECK(zkdl_validate(NULL, 5) == false);
+    CHECK(zkdl_last_error_code() == ZKDL_ERR_INVALID_ARGUMENT);
+    CHECK(zkdl_stringify(NULL, 4).ptr == NULL);
+    CHECK(zkdl_last_error_code() == ZKDL_ERR_INVALID_ARGUMENT);
     zkdl_str_t bad_str = { NULL, 10 };
     zkdl_string_free(bad_str);
 
-    /* Huge indent_spaces must clamp safely without overflow */
+    /* Huge indent_spaces must clamp safely without overflow and clear last_err */
     ZKdlDocument *d2 = zkdl_parse("a { b; }", 8);
     CHECK(d2 != NULL);
+    CHECK(zkdl_last_error_code() == ZKDL_ERR_OK);
     zkdl_str_t clamped = zkdl_stringify(d2, (size_t)-1);
     CHECK(clamped.ptr != NULL && clamped.len > 0 && clamped.len < 256);
+    CHECK(zkdl_last_error_code() == ZKDL_ERR_OK);
     zkdl_string_free(clamped);
     zkdl_free(d2);
 

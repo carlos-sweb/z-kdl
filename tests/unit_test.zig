@@ -119,3 +119,44 @@ test "KDL v2.0.0 slashdash zero-space and non-slashdash spacing rules" {
         try testing.expectEqual(@as(i64, 2), d2.nodes.items[0].args.items[0].payload.number.as_i64.?);
     }
 }
+
+test "structured Diagnostic reports code, line, column, offset, and validate" {
+    const alloc = testing.allocator;
+
+    // 1. Valid KDL via validate & validateWithDiagnostic
+    var ok_diag = zkdl.Diagnostic{ .code = .unexpected_token, .line = 9, .column = 9, .offset = 9 };
+    try zkdl.validate(alloc, "server \"api\" port=8080\n");
+    try zkdl.validateWithDiagnostic(alloc, "server \"api\" port=8080\n", &ok_diag);
+    try testing.expectEqual(zkdl.ErrorCode.ok, ok_diag.code);
+    try testing.expectEqual(@as(u32, 0), ok_diag.line);
+
+    // 2. Bare v1 keyword on line 2 -> INVALID_IDENTIFIER with exact line & column
+    const bad_kw = "ok 1\nnode true\n";
+    var d1: zkdl.Diagnostic = .{};
+    try testing.expectError(error.InvalidIdentifier, zkdl.parseWithDiagnostic(alloc, bad_kw, &d1));
+    try testing.expectEqual(zkdl.ErrorCode.invalid_identifier, d1.code);
+    try testing.expectEqualStrings("INVALID_IDENTIFIER", d1.code.name());
+    try testing.expectEqual(@as(u32, 2), d1.line);
+    try testing.expect(d1.column >= 6);
+    try testing.expect(d1.offset >= 10);
+
+    var msg_buf: [256]u8 = undefined;
+    const msg = d1.formatMessage(&msg_buf);
+    try testing.expect(std.mem.indexOf(u8, msg, "KDL [INVALID_IDENTIFIER] at 2:") != null);
+
+    // 3. Disallowed control character on line 2 -> DISALLOWED_CODE_POINT with exact offset
+    const bad_cp = "ok 1\nnode \"\x00\"\n";
+    var d2: zkdl.Diagnostic = .{};
+    try testing.expectError(error.DisallowedCodePoint, zkdl.validateWithDiagnostic(alloc, bad_cp, &d2));
+    try testing.expectEqual(zkdl.ErrorCode.disallowed_code_point, d2.code);
+    try testing.expectEqual(@as(u32, 2), d2.line);
+    try testing.expectEqual(@as(u32, 7), d2.column);
+    try testing.expectEqual(@as(usize, 11), d2.offset);
+
+    // 4. Unclosed children block -> UNCLOSED_BLOCK
+    const bad_blk = "parent {\n    child 1\n";
+    var d3: zkdl.Diagnostic = .{};
+    try testing.expectError(error.UnclosedBlock, zkdl.parseWithDiagnostic(alloc, bad_blk, &d3));
+    try testing.expectEqual(zkdl.ErrorCode.unclosed_block, d3.code);
+    try testing.expectEqual(@as(u32, 3), d3.line);
+}

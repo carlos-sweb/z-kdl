@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="0.1.2"
+VERSION="0.1.3"
 TAG="v${VERSION}"
 DIST_DIR="dist/${TAG}"
 STAGE_DIR="${DIST_DIR}/stage"

@@ -6,6 +6,9 @@ const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const limits = @import("limits.zig");
 const uni = @import("unicode.zig");
+pub const diagnostic = @import("diagnostic.zig");
+pub const Diagnostic = diagnostic.Diagnostic;
+pub const ErrorCode = diagnostic.ErrorCode;
 
 pub const ParseError = error{
     InputTooLarge,
@@ -26,8 +29,37 @@ pub const ParseError = error{
     OutOfMemory,
 };
 
+pub fn errorToCode(err: ParseError) ErrorCode {
+    return switch (err) {
+        error.InputTooLarge => .input_too_large,
+        error.InvalidUtf8 => .invalid_utf8,
+        error.DisallowedCodePoint => .disallowed_code_point,
+        error.UnexpectedEof => .unexpected_eof,
+        error.UnexpectedToken => .unexpected_token,
+        error.InvalidString => .invalid_string,
+        error.InvalidEscape => .invalid_escape,
+        error.InvalidNumber => .invalid_number,
+        error.InvalidIdentifier => .invalid_identifier,
+        error.InvalidKeyword => .invalid_keyword,
+        error.InvalidTypeAnnotation => .invalid_type_annotation,
+        error.UnclosedComment => .unclosed_comment,
+        error.UnclosedBlock => .unclosed_block,
+        error.DepthLimitExceeded => .depth_limit_exceeded,
+        error.NodeLimitExceeded => .node_limit_exceeded,
+        error.OutOfMemory => .out_of_memory,
+    };
+}
+
 pub fn parse(backing_alloc: Allocator, input: []const u8) ParseError!ast.Document {
-    if (input.len > limits.max_input_bytes) return error.InputTooLarge;
+    return parseWithDiagnostic(backing_alloc, input, null);
+}
+
+pub fn parseWithDiagnostic(backing_alloc: Allocator, input: []const u8, diag: ?*Diagnostic) ParseError!ast.Document {
+    if (diag) |d| d.* = .{};
+    if (input.len > limits.max_input_bytes) {
+        if (diag) |d| d.* = .{ .code = .input_too_large, .offset = limits.max_input_bytes };
+        return error.InputTooLarge;
+    }
     var doc = ast.Document.init(backing_alloc);
     errdefer doc.deinit();
 
@@ -47,16 +79,26 @@ pub fn parse(backing_alloc: Allocator, input: []const u8) ParseError!ast.Documen
     if (input.len >= 3 and input[0] == 0xEF and input[1] == 0xBB and input[2] == 0xBF) {
         p.pos = 3;
     }
-    try validateInput(input[p.pos..]);
+    var bad_rel: usize = 0;
+    validateInput(input[p.pos..], if (diag != null) &bad_rel else null) catch |err| {
+        if (diag) |d| d.* = Diagnostic.fromErrorCode(errorToCode(err), input, p.pos + bad_rel);
+        return err;
+    };
 
-    try p.parseNodes(&doc.nodes, false);
-    if (p.pos != p.input.len) return error.UnexpectedToken;
+    p.parseNodes(&doc.nodes, false) catch |err| {
+        if (diag) |d| d.* = Diagnostic.fromErrorCode(errorToCode(err), input, p.pos);
+        return err;
+    };
+    if (p.pos != p.input.len) {
+        if (diag) |d| d.* = Diagnostic.fromErrorCode(.unexpected_token, input, p.pos);
+        return error.UnexpectedToken;
+    }
     return doc;
 }
 
 /// SIMD-accelerated validation that the entire document (after optional leading BOM)
 /// is valid UTF-8 and contains zero KDL v2.0.0 disallowed literal code points.
-fn validateInput(slice: []const u8) ParseError!void {
+fn validateInput(slice: []const u8, err_offset: ?*usize) ParseError!void {
     const Vec = @Vector(16, u8);
     const v_ascii_max: Vec = @splat(0x7F);
     const v_lo_max: Vec = @splat(0x08);
@@ -79,11 +121,20 @@ fn validateInput(slice: []const u8) ParseError!void {
         while (i < chunk_end) {
             const b = slice[i];
             if (b < 0x80) {
-                if (uni.isDisallowedCodePoint(b)) return error.DisallowedCodePoint;
+                if (uni.isDisallowedCodePoint(b)) {
+                    if (err_offset) |o| o.* = i;
+                    return error.DisallowedCodePoint;
+                }
                 i += 1;
             } else {
-                const d = uni.decodeUtf8(slice, i) catch return error.InvalidUtf8;
-                if (uni.isDisallowedCodePoint(d.cp)) return error.DisallowedCodePoint;
+                const d = uni.decodeUtf8(slice, i) catch {
+                    if (err_offset) |o| o.* = i;
+                    return error.InvalidUtf8;
+                };
+                if (uni.isDisallowedCodePoint(d.cp)) {
+                    if (err_offset) |o| o.* = i;
+                    return error.DisallowedCodePoint;
+                }
                 i += d.len;
             }
         }
@@ -91,12 +142,21 @@ fn validateInput(slice: []const u8) ParseError!void {
     while (i < slice.len) {
         const b = slice[i];
         if (b < 0x80) {
-            if (uni.isDisallowedCodePoint(b)) return error.DisallowedCodePoint;
+            if (uni.isDisallowedCodePoint(b)) {
+                if (err_offset) |o| o.* = i;
+                return error.DisallowedCodePoint;
+            }
             i += 1;
             continue;
         }
-        const d = uni.decodeUtf8(slice, i) catch return error.InvalidUtf8;
-        if (uni.isDisallowedCodePoint(d.cp)) return error.DisallowedCodePoint;
+        const d = uni.decodeUtf8(slice, i) catch {
+            if (err_offset) |o| o.* = i;
+            return error.InvalidUtf8;
+        };
+        if (uni.isDisallowedCodePoint(d.cp)) {
+            if (err_offset) |o| o.* = i;
+            return error.DisallowedCodePoint;
+        }
         i += d.len;
     }
 }
